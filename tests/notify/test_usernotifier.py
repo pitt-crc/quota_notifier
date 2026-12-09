@@ -5,13 +5,13 @@ import pwd
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from sqlalchemy import select
 
-from quota_notifier.disk_utils import GenericQuota
+from quota_notifier.disk_utils import GenericQuota, VastApiQuota
 from quota_notifier.notify import UserNotifier
-from quota_notifier.orm import DBConnection, Notification
+from quota_notifier.orm import DBConnection, KnownUser, Notification
 from quota_notifier.settings import ApplicationSettings, FileSystemSchema
 from quota_notifier.shell import User
 from tests.base import DefaultSetupTeardown
@@ -57,6 +57,43 @@ class GetUsers(DefaultSetupTeardown, TestCase):
         self.assertNotIn(0, returned_gids)
 
 
+class GetUsersFromVastQuotas(DefaultSetupTeardown, TestCase):
+    """Test ``get_users`` derives candidates from cached VAST quota data when ``ihome`` is configured"""
+
+    def setUp(self) -> None:
+        """Configure an ``ihome`` file system backed by fake, pre-cached VAST quota data"""
+
+        ApplicationSettings.reset_defaults()
+
+        self.ihome_dir = TemporaryDirectory()
+        self.addCleanup(self.ihome_dir.cleanup)
+
+        self.ihome_file_system = FileSystemSchema(
+            name='ihome', path=self.ihome_dir.name, type='ihome', thresholds=[50])
+        ApplicationSettings.set(file_systems=[self.ihome_file_system], uid_blacklist=set(), gid_blacklist=set())
+
+        self.existing_user = os.getenv('USER')
+        VastApiQuota._cached_quotas = {
+            f'{self.ihome_dir.name}/{self.existing_user}': (10, 100),
+            f'{self.ihome_dir.name}/this-user-should-not-exist': (10, 100),
+        }
+        self.addCleanup(setattr, VastApiQuota, '_cached_quotas', None)
+
+    def test_only_resolvable_users_returned(self) -> None:
+        """Test only usernames that resolve via ``pwd`` are returned"""
+
+        usernames = {user.username for user in UserNotifier().get_users()}
+        self.assertEqual({self.existing_user}, usernames)
+
+    def test_falls_back_to_full_enumeration_without_ihome(self) -> None:
+        """Test a full passwd enumeration is used when no ``ihome`` file system is configured"""
+
+        ApplicationSettings.set(file_systems=[])
+        all_usernames = {entry.pw_name for entry in pwd.getpwall()}
+        returned_usernames = {user.username for user in UserNotifier().get_users()}
+        self.assertEqual(all_usernames, returned_usernames)
+
+
 class GetUserQuotas(DefaultSetupTeardown, TestCase):
     """Test the fetching of user quotas via the ``get_user_quotas`` method"""
 
@@ -92,6 +129,267 @@ class GetUserQuotas(DefaultSetupTeardown, TestCase):
 
         quota = UserNotifier().get_user_quotas(self.test_user)[0]
         self.assertEqual(self.test_user.group, quota.path.name)
+
+    def test_skips_filesystem_when_group_unresolvable(self) -> None:
+        """Test a file system is skipped (not raised) when the user's group cannot be resolved
+
+        A ``KeyError`` from ``grp.getgrgid`` must not abort ``get_user_quotas`` -
+        the affected file system is skipped and the method still returns normally.
+        """
+
+        with patch('quota_notifier.shell.grp.getgrgid', side_effect=KeyError('gid not found')):
+            quotas = UserNotifier().get_user_quotas(self.test_user)
+
+        self.assertEqual([], quotas)
+
+    def test_other_filesystems_still_scanned_on_group_failure(self) -> None:
+        """Test other file systems are still scanned when one file system's group can't be resolved"""
+
+        # Add a second, ihome-type file system that does not depend on the user's group
+        ihome_dir = TemporaryDirectory()
+        self.addCleanup(ihome_dir.cleanup)
+        ihome_file_system = FileSystemSchema(name='ihome', path=ihome_dir.name, type='ihome', thresholds=[50])
+        ApplicationSettings.set(file_systems=[self.mock_file_system, ihome_file_system])
+
+        # Pre-cache a VAST quota for the user's home directory so no real API call is made
+        home_path = str(self.test_user.home_dir).rstrip('/')
+        VastApiQuota._cached_quotas = {home_path: (50, 100)}
+        self.addCleanup(setattr, VastApiQuota, '_cached_quotas', None)
+
+        with patch('quota_notifier.shell.grp.getgrgid', side_effect=KeyError('gid not found')):
+            quotas = UserNotifier().get_user_quotas(self.test_user)
+
+        # The broken `generic` file system is skipped, but the `ihome` file system is still returned
+        self.assertEqual(1, len(quotas))
+        self.assertEqual('ihome', quotas[0].name)
+
+
+class UserCountIsSane(DefaultSetupTeardown, TestCase):
+    """Test the ``_user_count_is_sane`` method"""
+
+    def test_above_threshold(self) -> None:
+        """Test the method returns ``True`` when the user count exceeds the minimum"""
+
+        ApplicationSettings.set(min_user_count=3)
+        self.assertTrue(UserNotifier._user_count_is_sane([User('a'), User('b'), User('c'), User('d')]))
+
+    def test_equal_to_threshold(self) -> None:
+        """Test the method returns ``True`` when the user count equals the minimum"""
+
+        ApplicationSettings.set(min_user_count=3)
+        self.assertTrue(UserNotifier._user_count_is_sane([User('a'), User('b'), User('c')]))
+
+    def test_below_threshold(self) -> None:
+        """Test the method returns ``False`` when the user count is below the minimum"""
+
+        ApplicationSettings.set(min_user_count=3)
+        self.assertFalse(UserNotifier._user_count_is_sane([User('a')]))
+
+    def test_default_threshold(self) -> None:
+        """Test the default minimum user count is 100"""
+
+        self.assertEqual(100, ApplicationSettings.get('min_user_count'))
+
+
+class SendNotificationsFailClosed(DefaultSetupTeardown, TestCase):
+    """Test ``send_notifications`` aborts without side effects when too few users are discovered"""
+
+    def setUp(self) -> None:
+        """Configure a minimal, in-memory application for testing"""
+
+        ApplicationSettings.reset_defaults()
+        ApplicationSettings.set(db_url='sqlite:///:memory:', min_user_count=5)
+        DBConnection.configure('sqlite:///:memory:')
+
+        self.mock_file_system = FileSystemSchema(name='test', path='/', type='generic', thresholds=[50])
+        ApplicationSettings.set(file_systems=[self.mock_file_system])
+
+    @patch('quota_notifier.notify.UserNotifier.notify_user')
+    @patch('quota_notifier.notify.UserNotifier.get_users', return_value=[User('user1'), User('user2')])
+    def test_users_not_notified(self, mock_get_users, mock_notify_user) -> None:
+        """Test no users are scanned/notified when the discovered count is below the minimum"""
+
+        UserNotifier().send_notifications()
+        mock_notify_user.assert_not_called()
+
+    @patch('quota_notifier.notify.UserNotifier.get_users', return_value=[User('user1')])
+    def test_no_database_changes(self, mock_get_users) -> None:
+        """Test no database records are written when the run is aborted"""
+
+        UserNotifier().send_notifications()
+        with DBConnection.session() as session:
+            self.assertEqual([], session.execute(select(Notification)).scalars().all())
+
+    @patch('quota_notifier.notify.logging.getLogger')
+    @patch('quota_notifier.notify.UserNotifier.get_users', return_value=[User('user1')])
+    def test_admin_notified_when_configured(self, mock_get_users, mock_get_logger) -> None:
+        """Test a critical admin notification is issued when admin emails are configured"""
+
+        ApplicationSettings.set(admin_emails=['admin@example.com'])
+        UserNotifier().send_notifications()
+
+        mock_get_logger.assert_any_call('smtp_logger')
+        mock_get_logger.return_value.critical.assert_called()
+
+    @patch('quota_notifier.notify.logging.getLogger')
+    @patch('quota_notifier.notify.UserNotifier.get_users', return_value=[User('user1')])
+    def test_no_admin_notification_when_unconfigured(self, mock_get_users, mock_get_logger) -> None:
+        """Test no critical admin notification is issued when no admin emails are configured"""
+
+        ApplicationSettings.set(admin_emails=[])
+        UserNotifier().send_notifications()
+
+        mock_get_logger.return_value.critical.assert_not_called()
+
+    @patch('quota_notifier.notify.UserNotifier.get_users', return_value=[User(f'user{i}') for i in range(10)])
+    def test_run_proceeds_above_threshold(self, mock_get_users) -> None:
+        """Test the run proceeds normally when the discovered user count meets the minimum"""
+
+        with patch('quota_notifier.notify.UserNotifier.notify_user') as mock_notify_user:
+            UserNotifier().send_notifications()
+
+        self.assertEqual(10, mock_notify_user.call_count)
+
+
+class AuditGroupDirectories(DefaultSetupTeardown, TestCase):
+    """Test the ``_audit_group_directories`` method"""
+
+    def setUp(self) -> None:
+        """Create a `generic` file system with one matched and one orphaned project directory"""
+
+        ApplicationSettings.reset_defaults()
+
+        self.temp_dir = TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+
+        self.test_user = User(os.getenv('USER'))
+        (Path(self.temp_dir.name) / self.test_user.group).mkdir()
+        self.orphan_dir = Path(self.temp_dir.name) / 'orphaned-group'
+        self.orphan_dir.mkdir()
+
+        self.mock_file_system = FileSystemSchema(
+            name='test', path=self.temp_dir.name, type='generic', thresholds=[50])
+        ApplicationSettings.set(file_systems=[self.mock_file_system])
+
+    def test_warns_on_unmatched_directory(self) -> None:
+        """Test a WARNING is logged for a project directory with no matching resolved user"""
+
+        with self.assertLogs(level='WARNING') as captured:
+            UserNotifier._audit_group_directories([self.test_user])
+
+        self.assertTrue(any('orphaned-group' in message for message in captured.output))
+
+    def test_no_warning_when_all_directories_matched(self) -> None:
+        """Test no WARNING is logged when every directory has a matching resolved user"""
+
+        self.orphan_dir.rmdir()
+        with self.assertNoLogs(level='WARNING'):
+            UserNotifier._audit_group_directories([self.test_user])
+
+
+class WarnOnCoverageRegression(DefaultSetupTeardown, TestCase):
+    """Test the ``_warn_on_coverage_regression`` method"""
+
+    def setUp(self) -> None:
+        """Run tests against a temporary database in memory"""
+
+        ApplicationSettings.reset_defaults()
+        ApplicationSettings.set(db_url='sqlite:///:memory:')
+        DBConnection.configure('sqlite:///:memory:')
+
+    def test_first_run_seeds_known_users_without_warning(self) -> None:
+        """Test the first run records users without raising any warnings"""
+
+        with patch('quota_notifier.notify.logging.getLogger') as mock_get_logger:
+            UserNotifier._warn_on_coverage_regression([User('root')])
+
+        mock_get_logger.return_value.warning.assert_not_called()
+
+        with DBConnection.session() as session:
+            usernames = {row.username for row in session.execute(select(KnownUser)).scalars().all()}
+        self.assertEqual({'root'}, usernames)
+
+    def test_warns_when_valid_user_missing(self) -> None:
+        """Test a WARNING is logged when a previously seen, still-valid user is missing"""
+
+        UserNotifier._warn_on_coverage_regression([User('root')])
+
+        with patch('quota_notifier.notify.logging.getLogger') as mock_get_logger:
+            UserNotifier._warn_on_coverage_regression([])
+
+        mock_get_logger.assert_any_call('console_logger')
+        mock_get_logger.return_value.warning.assert_called_once()
+        self.assertIn('root', mock_get_logger.return_value.warning.call_args.args[0])
+
+    def test_no_warning_when_missing_user_no_longer_exists(self) -> None:
+        """Test no warning is logged (and the record is dropped) for a user that no longer exists at all"""
+
+        UserNotifier._warn_on_coverage_regression([User('this-user-should-not-exist')])
+
+        with patch('quota_notifier.notify.logging.getLogger') as mock_get_logger:
+            UserNotifier._warn_on_coverage_regression([])
+
+        mock_get_logger.return_value.warning.assert_not_called()
+
+        with DBConnection.session() as session:
+            usernames = {row.username for row in session.execute(select(KnownUser)).scalars().all()}
+        self.assertEqual(set(), usernames)
+
+
+class SendNotificationsIhomeDiscovery(DefaultSetupTeardown, TestCase):
+    """Test end-to-end user discovery from bulk VAST quota data during ``send_notifications``"""
+
+    def setUp(self) -> None:
+        """Configure an in-memory application with a single ``ihome`` file system"""
+
+        ApplicationSettings.reset_defaults()
+        ApplicationSettings.set(db_url='sqlite:///:memory:', min_user_count=1)
+        DBConnection.configure('sqlite:///:memory:')
+
+        self.ihome_dir = TemporaryDirectory()
+        self.addCleanup(self.ihome_dir.cleanup)
+
+        self.ihome_file_system = FileSystemSchema(
+            name='ihome', path=self.ihome_dir.name, type='ihome', thresholds=[50])
+        ApplicationSettings.set(file_systems=[self.ihome_file_system], uid_blacklist=set(), gid_blacklist=set())
+
+        self.existing_user = os.getenv('USER')
+        self.addCleanup(setattr, VastApiQuota, '_cached_quotas', None)
+
+    @patch('quota_notifier.disk_utils.VastApiQuota._get_client')
+    def test_discovers_user_from_bulk_vast_fetch(self, mock_get_client) -> None:
+        """Test a user is discovered from a bulk VAST fetch and then individually notified"""
+
+        mock_client = MagicMock()
+        mock_client.quotas.get.return_value = [
+            {'path': f'{self.ihome_dir.name}/{self.existing_user}', 'hard_limit': 100, 'used_capacity': 10},
+        ]
+        mock_get_client.return_value = mock_client
+
+        with patch('quota_notifier.notify.UserNotifier.notify_user') as mock_notify_user:
+            UserNotifier().send_notifications()
+
+        mock_notify_user.assert_called_once()
+        notified_user = mock_notify_user.call_args.args[0]
+        self.assertEqual(self.existing_user, notified_user.username)
+
+    @patch('quota_notifier.disk_utils.VastApiQuota._get_client')
+    def test_aborts_when_vast_caching_fails(self, mock_get_client) -> None:
+        """Test a VAST API failure drives the discovered user count to zero and aborts the run
+
+        With no other identity backend to fall back on, a bulk VAST API
+        failure must not be silently tolerated - it should cascade into the
+        same fail-closed abort used for an implausibly small user count.
+        """
+
+        mock_get_client.side_effect = RuntimeError('VAST API unreachable')
+
+        with patch('quota_notifier.notify.UserNotifier.notify_user') as mock_notify_user:
+            UserNotifier().send_notifications()
+
+        mock_notify_user.assert_not_called()
+        with DBConnection.session() as session:
+            self.assertEqual([], session.execute(select(Notification)).scalars().all())
 
 
 class GetLastThreshold(DefaultSetupTeardown, TestCase):

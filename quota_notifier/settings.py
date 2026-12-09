@@ -127,6 +127,14 @@ class SettingsSchema(BaseSettings):
         default=30,
         description='Give up on checking a file system after the given number of seconds.')
 
+    min_user_count: int = Field(
+        title='Minimum Expected User Count',
+        default=100,
+        description=(
+            'Abort the run (without sending notifications or writing to the database) if fewer '
+            'than this many users are discovered. Guards against a degraded identity backend '
+            '(e.g. an empty SSSD enumeration cache) silently producing a near-empty user list.'))
+
     # Settings for application logging
     log_level: Literal['DEBUG', 'INFO', 'WARNING', 'ERROR'] = Field(
         title='Logging Level',

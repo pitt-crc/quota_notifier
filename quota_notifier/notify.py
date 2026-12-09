@@ -13,13 +13,13 @@ from email.message import EmailMessage
 from pathlib import Path
 from smtplib import SMTP
 from typing import Collection, Optional, Set, Union, Tuple, List
-from typing import Iterable
+from typing import Iterable, Iterator
 
 from sqlalchemy import delete, insert, select
 from sqlalchemy.orm import Session
 
 from .disk_utils import AbstractQuota, BeeGFSQuota, QuotaFactory, VastApiQuota
-from .orm import DBConnection, Notification
+from .orm import DBConnection, KnownUser, Notification
 from .settings import ApplicationSettings
 from .shell import User
 
@@ -93,11 +93,11 @@ class UserNotifier:
     """Issue and manage user quota notifications"""
 
     @classmethod
-    def get_users(cls) -> Iterable[User]:
+    def get_users(cls) -> List[User]:
         """Return a collection of users to check quotas for
 
         Returns:
-            An iterable collection of ``User`` objects
+            A list of ``User`` objects
         """
 
         logging.info('Fetching user list...')
@@ -105,12 +105,45 @@ class UserNotifier:
         gid_blacklist = ApplicationSettings.get('gid_blacklist')
 
         allowed_users = []
-        for user in User.iter_all_users():
+        for user in cls._candidate_users():
             if not (cls._id_in_blacklist(user.uid, uid_blacklist) or cls._id_in_blacklist(user.gid, gid_blacklist)):
                 allowed_users.append(user)
 
         logging.debug(f'Found {len(allowed_users)} non-blacklisted users')
         return allowed_users
+
+    @staticmethod
+    def _candidate_users() -> Iterator[User]:
+        """Return candidate users to evaluate for quota notifications
+
+        When at least one ``ihome`` file system is configured, candidates are
+        derived from cached VAST quota paths (e.g. ``/ihome/<group>/<username>``)
+        and resolved individually via ``pwd.getpwnam``. This avoids the full
+        passwd/group enumeration performed by ``User.iter_all_users``, which
+        requires SSSD ``enumerate = True`` and does not scale well against
+        large directory services.
+
+        Otherwise, falls back to a full enumeration via ``User.iter_all_users``.
+
+        Yields:
+            Resolved ``User`` instances
+        """
+
+        file_systems = ApplicationSettings.get('file_systems')
+        ihome_mounts = [str(fs.path).rstrip('/') for fs in file_systems if fs.type == 'ihome']
+        if not ihome_mounts:
+            yield from User.iter_all_users()
+            return
+
+        usernames = set()
+        for quota_path in VastApiQuota.cached_paths():
+            if any(quota_path == mount or quota_path.startswith(f'{mount}/') for mount in ihome_mounts):
+                usernames.add(Path(quota_path).name)
+
+        for username in usernames:
+            user = User.from_name_if_exists(username)
+            if user is not None:
+                yield user
 
     @staticmethod
     def _id_in_blacklist(id_value: int, blacklist: Set[Union[int, Tuple[int, int]]]) -> bool:
@@ -134,6 +167,105 @@ class UserNotifier:
         return False
 
     @staticmethod
+    def _user_count_is_sane(users: Collection[User]) -> bool:
+        """Return whether the number of discovered users is above the configured minimum
+
+        Guards against a degraded identity backend (e.g. an empty SSSD
+        enumeration cache) producing a near-empty user list that would
+        otherwise be scanned "successfully" without notifying anyone.
+
+        Args:
+            users: The discovered users to check
+
+        Returns:
+            Whether the number of users meets or exceeds the ``min_user_count`` setting
+        """
+
+        min_user_count = ApplicationSettings.get('min_user_count')
+        if len(users) < min_user_count:
+            logging.getLogger('console_logger').error(
+                f'Only discovered {len(users)} user(s), which is below the configured minimum of '
+                f'{min_user_count} (see the `min_user_count` setting). This usually indicates a '
+                'degraded identity backend (e.g. an empty SSSD enumeration cache) rather than a '
+                'genuinely small user population.')
+            return False
+
+        return True
+
+    @staticmethod
+    def _audit_group_directories(users: Collection[User]) -> None:
+        """Warn about project directories with no resolvable, notifiable user
+
+        For ``generic``/``vast`` file systems, usage is attributed to a user
+        by matching their primary group name to a subdirectory of the file
+        system. Since the user list is derived from ihome quota data rather
+        than a full passwd enumeration (see ``_candidate_users``), a project
+        directory whose group has no member in the discovered ``users`` list
+        would otherwise go unmonitored without any indication why.
+
+        Args:
+            users: The users discovered for this run
+        """
+
+        resolved_groups = {user.group for user in users} - {None}
+
+        for file_sys in ApplicationSettings.get('file_systems'):
+            if file_sys.type not in ('generic', 'vast'):
+                continue
+
+            try:
+                subdirs = {entry.name for entry in file_sys.path.iterdir() if entry.is_dir()}
+
+            except OSError as caught:
+                logging.warning(f'Could not list directory entries for {file_sys.name!r}: {caught}')
+                continue
+
+            unmatched = sorted(subdirs - resolved_groups)
+            if unmatched:
+                logging.warning(
+                    f'File system {file_sys.name!r} has {len(unmatched)} project directory(s) with no '
+                    f'resolvable, notifiable user and will not receive quota notifications: {unmatched[:20]}')
+
+    @staticmethod
+    def _warn_on_coverage_regression(users: Collection[User]) -> None:
+        """Warn when a previously discovered, still-valid user drops out of the current run
+
+        A user who legitimately left the organization fails to resolve via
+        ``pwd.getpwnam`` and is already handled elsewhere (see
+        ``User.from_name_if_exists``). A user who still resolves but is
+        missing from the current run's discovered list likely indicates a
+        gap in the underlying discovery data (e.g. a missing or stale VAST
+        quota record) rather than a genuine change in the user population.
+
+        Args:
+            users: The users discovered for this run
+        """
+
+        current_usernames = {user.username for user in users}
+
+        with DBConnection.session() as session:
+            previously_seen = {row.username for row in session.execute(select(KnownUser)).scalars().all()}
+
+            missing = previously_seen - current_usernames
+            still_valid = sorted(name for name in missing if User.from_name_if_exists(name) is not None)
+            if still_valid:
+                logging.getLogger('console_logger').warning(
+                    f'{len(still_valid)} previously discovered user(s) are missing from this run despite '
+                    f'still having a valid account: {still_valid}. This may indicate missing or stale '
+                    'quota data rather than a genuine change in the user population.')
+
+            # Drop usernames that no longer resolve to a real account at all,
+            # and record this run's users as part of the new baseline
+            no_longer_exists = missing - set(still_valid)
+            if no_longer_exists:
+                session.execute(delete(KnownUser).where(KnownUser.username.in_(no_longer_exists)))
+
+            for username in current_usernames - previously_seen:
+                session.add(KnownUser(username=username))
+
+            session.commit()
+
+    @staticmethod
     def get_user_quotas(user: User) -> List[AbstractQuota]:
         """Return a tuple of quotas assigned to a given user
 
@@ -146,14 +278,26 @@ class UserNotifier:
 
         quota_list = []
         for file_sys in ApplicationSettings.get('file_systems'):
-            if file_sys.type == 'ihome':
-                user_path = user.home_dir
+            try:
+                if file_sys.type == 'ihome':
+                    user_path = user.home_dir
 
-            elif file_sys.type in ('generic', 'vast'):
-                user_path = file_sys.path / user.group
+                elif file_sys.type in ('generic', 'vast'):
+                    if user.group is None:
+                        raise LookupError(f'no resolvable primary group for user {user.username}')
 
-            else:
-                user_path = file_sys.path
+                    user_path = file_sys.path / user.group
+
+                else:
+                    user_path = file_sys.path
+
+            except LookupError as caught:
+                # A single unresolvable file system (e.g. a transient group lookup
+                # failure) must not prevent the user's other file systems from
+                # being scanned, and must not be treated as a fatal error.
+                logging.warning(
+                    f'Skipping file system {file_sys.name!r} for {user.username}: {caught}')
+                continue
 
             quota = QuotaFactory(quota_type=file_sys.type, name=file_sys.name, path=user_path, user=user)
             if quota:
@@ -274,25 +418,44 @@ class UserNotifier:
     def send_notifications(self) -> None:
         """Send email notifications to any users who have exceeded a notification threshold"""
 
+        file_systems = ApplicationSettings.get('file_systems')
+        ihome_configured = any(fs.type == 'ihome' for fs in file_systems)
+
+        # Cache VAST API quotas before building the user list: when an `ihome`
+        # file system is configured, user discovery is derived from this data
+        # (see `_candidate_users`) rather than a full passwd enumeration, so
+        # the cache must already be populated. A caching failure here drives
+        # the discovered user count to zero, which is caught by the
+        # fail-closed check below rather than silently limping along.
+        if ihome_configured:
+            try:
+                VastApiQuota.cache_quotas()
+            except Exception as caught:
+                logging.error(f'Failed to cache VAST quotas: {caught}')
+                VastApiQuota._cached_quotas = {}
+
         users = self.get_users()
+        if not self._user_count_is_sane(users):
+            if ApplicationSettings.get('admin_emails'):
+                logging.getLogger('smtp_logger').critical(
+                    'Quota notifier aborted: the discovered user count was implausibly low. '
+                    'See the application logs for details. This likely indicates a degraded '
+                    'identity backend rather than a genuine drop in user population. No '
+                    'notifications were sent and no database changes were made.'
+                )
 
-        # Cache queries for BeeGFS and VAST API backed file systems
+            return
+
+        self._audit_group_directories(users)
+        self._warn_on_coverage_regression(users)
+
+        # Cache BeeGFS queries, which depend on the resolved user list for group IDs
         logging.info('Checking for cachable file system queries...')
-        cachable_systems_found = False
-        vast_quotas_cached = False
-
-        for file_system in ApplicationSettings.get('file_systems'):
+        cachable_systems_found = ihome_configured
+        for file_system in file_systems:
             if file_system.type == 'beegfs':
                 cachable_systems_found = True
                 BeeGFSQuota.cache_quotas(name=file_system.name, path=file_system.path, users=users)
-
-            elif file_system.type == 'ihome' and not vast_quotas_cached:
-                cachable_systems_found = vast_quotas_cached = True
-                try:
-                    VastApiQuota.cache_quotas()
-                except Exception as caught:
-                    logging.error(f'Failed to cache VAST quotas; ihome users will be skipped this run: {caught}')
-                    VastApiQuota._cached_quotas = {}
 
         if not cachable_systems_found:
             logging.debug('No cachable system queries found')

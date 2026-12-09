@@ -65,10 +65,40 @@ class User:
 
     @classmethod
     def iter_all_users(cls) -> Iterator[User]:
-        """Iterable over user objects for all users on the system"""
+        """Iterable over user objects for all users on the system
+
+        This requires a full passwd/group enumeration (e.g. SSSD
+        ``enumerate = True``), which does not scale well against large
+        directory services. Prefer ``from_name_if_exists`` when a list of
+        candidate usernames is already known.
+        """
 
         for user_entry in pwd.getpwall():
             yield cls(user_entry.pw_name)
+
+    @classmethod
+    def from_name_if_exists(cls, username: str) -> Optional[User]:
+        """Return a ``User`` instance for the given username if a matching account exists
+
+        Unlike ``iter_all_users``, this performs a single, targeted lookup via
+        ``pwd.getpwnam`` and does not require passwd/group enumeration, so it
+        resolves correctly even when SSSD enumeration is disabled.
+
+        Args:
+            username: The username to resolve
+
+        Returns:
+            A ``User`` instance, or ``None`` if no matching account exists
+        """
+
+        try:
+            pwd.getpwnam(username)
+
+        except KeyError:
+            logging.warning(f'Skipping candidate user {username!r}: no matching account found')
+            return None
+
+        return cls(username)
 
     @property
     def username(self) -> str:
@@ -77,10 +107,27 @@ class User:
         return self._username
 
     @property
-    def group(self) -> str:
-        """Fetch and return the users group name"""
+    def group(self) -> Optional[str]:
+        """Fetch and return the users group name
 
-        return grp.getgrgid(self.gid).gr_name
+        Returns:
+            The name of the user's primary group, or ``None`` if the group
+            cannot be resolved (e.g. a transient LDAP flap or a deleted group)
+        """
+
+        try:
+            gid = self.gid
+
+        except KeyError:
+            logging.warning(f'Could not resolve a primary group id for {self.username}')
+            return None
+
+        try:
+            return grp.getgrgid(gid).gr_name
+
+        except KeyError:
+            logging.warning(f'Could not resolve group name for gid {gid} ({self.username})')
+            return None
 
     @property
     def uid(self) -> int:

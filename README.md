@@ -92,6 +92,7 @@ Run `notifier --help` for the full argument list.
 | `uid_blacklist`    | `[0]`                                 | Do not notify users with these UID values.                                                          |
 | `gid_blacklist`    | `[0]`                                 | Do not notify groups with these GID values.                                                         |
 | `disk_timeout`     | `30`                                  | Give up on checking a file system after this many seconds.                                          |
+| `min_user_count`   | `100`                                 | Abort the run (no notifications, no database changes) if fewer users than this are discovered.      |
 | `log_level`        | `INFO`                                | Application logging level. One of `DEBUG`, `INFO`, `WARNING`, or `ERROR`.                           |
 | `log_path`         |                                       | Optionally log application events to a file.                                                        |
 | `smtp_host`        | System default                        | Name of the SMTP host server.                                                                       |
@@ -159,6 +160,48 @@ inclusive ID ranges. To ignore the `root` user in addition to users `100` throug
 ```
 
 The default value for both options is `[0]`, which excludes the `root` user and group.
+
+### User Discovery
+
+When one or more `ihome` file systems are configured, the list of users to check is
+derived from the bulk VAST quota data fetched for those file systems (each quota path
+looks like `/ihome/<group>/<username>`) rather than a full passwd/group enumeration.
+Each candidate username is then resolved individually via a targeted `getpwnam` lookup.
+Neither step requires SSSD `enumerate = True`, so sites that rely entirely on `ihome`
+for user home directories can safely disable enumeration.
+
+This has a few consequences worth knowing about:
+
+- A user with no `ihome` quota record (yet) will not be discovered at all, for any
+  configured file system - not just `ihome`. Verify that every account you expect to
+  be checked has an `ihome` allocation before disabling enumeration.
+- For `generic`/`vast` file systems (which notify based on a user's primary group
+  matching a project directory), a project directory whose group has no discovered
+  member logs a `WARNING` naming the orphaned directory, rather than silently never
+  notifying anyone for it.
+- A previously-discovered, still-valid user account that drops out of the current
+  run's list (without having been deleted) logs a `WARNING`, since this usually points
+  to missing/stale quota data rather than a real change in the user population.
+- If no `ihome` file system is configured at all, the notifier falls back to the
+  original full passwd/group enumeration via `pwd.getpwall()`.
+
+### Guarding Against a Degraded Identity Backend
+
+User discovery depends on the system's identity backend (e.g. SSSD/LDAP) returning a
+complete user list. If that backend is degraded - for example, an empty enumeration
+cache after a flush - it can silently return only a handful of local accounts, which
+would otherwise cause the notifier to run "successfully" while notifying no one.
+
+A failed bulk VAST quota fetch (see [User Discovery](#user-discovery)) is also covered:
+it drives the discovered user count to zero, which trips the same check below.
+
+To guard against this, the notifier aborts the entire run - without sending any
+notifications or writing to the database - if the number of discovered users falls
+below `min_user_count` (default `100`). An `ERROR` is logged, and a `CRITICAL` message
+is sent to `admin_emails` if configured. Set `min_user_count` to match the smallest
+user count you would ever expect on a healthy system - when using VAST-derived
+discovery, that's closer to your `ihome` user population than your full passwd
+enumeration count.
 
 ### Email Template
 
