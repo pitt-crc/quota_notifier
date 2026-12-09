@@ -133,30 +133,61 @@ class UserNotifier:
         return None
 
     @staticmethod
+    def _list_group_directory_names(file_sys) -> Optional[Set[str]]:
+        """Return the directory names found directly under a file system's mount
+
+        This is the single source of truth for "which project groups exist"
+        on a group-keyed file system, shared by both discovery
+        (``_candidate_users``) and the orphan audit
+        (``_audit_group_directories``) so the two can't diverge. ``generic``/
+        ``vast`` quota computation reads the filesystem directly via
+        ``statvfs`` (see ``GenericQuota``/``VastBackedQuota.get_quota``) and
+        never consults the bulk VAST API quota-record cache - that cache is
+        only wired up for ``ihome``. So a quota record's presence is not a
+        reliable signal for which groups have a real, enforced allocation;
+        the directory listing is.
+
+        Args:
+            file_sys: A ``generic``/``vast`` file system setting
+
+        Returns:
+            A set of directory names, or ``None`` if the directory could not be listed
+        """
+
+        try:
+            return {entry.name for entry in file_sys.path.iterdir() if entry.is_dir()}
+
+        except OSError as caught:
+            logging.warning(f'Could not list directory entries for {file_sys.name!r}: {caught}')
+            return None
+
+    @staticmethod
     def _candidate_users() -> Iterator[User]:
         """Return candidate users to evaluate for quota notifications
 
         When at least one ``ihome`` file system is configured, candidates are
-        derived from cached VAST quota data rather than a full passwd/group
-        enumeration (``User.iter_all_users``), which requires SSSD
-        ``enumerate = True`` and does not scale well against large directory
-        services:
+        derived from cached VAST quota data and directory listings rather
+        than a full passwd/group enumeration (``User.iter_all_users``), which
+        requires SSSD ``enumerate = True`` and does not scale well against
+        large directory services:
 
         - ``ihome`` quota paths directly encode (group, username) pairs
           (``/ihome/<group>/<username>``), giving user candidates for free.
           Only a path exactly two levels below the mount counts - deeper
           paths are files/subdirectories inside a user's home, not usernames.
-        - ``generic``/``vast`` quota paths are group-keyed
-          (``/<mount>/<group>``, exactly one level below the mount). Each
-          such group is expanded to its members via a single, targeted
-          ``getgrnam`` lookup (secondary/``gr_mem`` members). Primary-group
-          members are not looked up separately - ``gr_mem`` never includes
-          them - but any primary-group member who also has an ihome
-          allocation is already in the candidate pool from the first step,
-          since their ihome path encodes that same primary group. A primary
-          member with *no* ihome allocation and *no* secondary membership
-          cannot be discovered without a full enumeration; see
-          ``_audit_group_directories``, which flags this residual case.
+        - ``generic``/``vast`` project groups are the directories listed
+          directly under each such mount (see ``_list_group_directory_names``
+          for why this - not the VAST quota-record cache - is the right
+          source). Each group is expanded to its members via a single,
+          targeted ``getgrnam`` lookup (secondary/``gr_mem`` members).
+          Primary-group members are not looked up separately - ``gr_mem``
+          never includes them - but any primary-group member who also has
+          an ihome allocation is already in the candidate pool from the
+          first step, since their ihome path encodes that same primary
+          group. A primary member with *no* ihome allocation and *no*
+          secondary membership cannot be discovered without a full
+          enumeration; see ``_audit_group_directories``, which flags this
+          residual case.
 
         Falls back to a full enumeration via ``User.iter_all_users`` only
         when no ``ihome`` file system is configured at all.
@@ -171,26 +202,23 @@ class UserNotifier:
             yield from User.iter_all_users()
             return
 
-        group_mounts = [str(fs.path).rstrip('/') for fs in file_systems if fs.type in ('generic', 'vast')]
-
         ihome_usernames = set()
-        candidate_groups = set()
         for quota_path in VastApiQuota.cached_paths():
             for mount in ihome_mounts:
                 relative = UserNotifier._relative_to_mount(quota_path, mount)
                 if relative and relative.count('/') == 1:
                     ihome_usernames.add(relative.rsplit('/', 1)[1])
 
-            for mount in group_mounts:
-                relative = UserNotifier._relative_to_mount(quota_path, mount)
-                if relative and '/' not in relative:
-                    candidate_groups.add(relative)
-
         resolved_users = {}
         for username in ihome_usernames:
             user = User.from_name_if_exists(username)
             if user is not None:
                 resolved_users[username] = user
+
+        candidate_groups = set()
+        for file_sys in file_systems:
+            if file_sys.type in ('generic', 'vast'):
+                candidate_groups.update(UserNotifier._list_group_directory_names(file_sys) or set())
 
         for group in candidate_groups:
             for username in group_secondary_members(group) - resolved_users.keys():
@@ -291,10 +319,12 @@ class UserNotifier:
 
         For ``generic``/``vast`` file systems, usage is attributed to a user
         by matching their primary group name to a subdirectory of the file
-        system. Since the user list is derived from ihome quota data rather
-        than a full passwd enumeration (see ``_candidate_users``), a project
-        directory whose group has no member in the discovered ``users`` list
-        would otherwise go unmonitored without any indication why.
+        system. A project directory whose group has no member in the
+        discovered ``users`` list would otherwise go unmonitored without any
+        indication why. Uses ``_list_group_directory_names`` - the same
+        source ``_candidate_users`` uses to discover members for these file
+        systems - so this audit can't flag a group as uncovered against a
+        different notion of "which groups exist" than discovery itself used.
 
         Args:
             users: The users discovered for this run
@@ -306,11 +336,8 @@ class UserNotifier:
             if file_sys.type not in ('generic', 'vast'):
                 continue
 
-            try:
-                subdirs = {entry.name for entry in file_sys.path.iterdir() if entry.is_dir()}
-
-            except OSError as caught:
-                logging.warning(f'Could not list directory entries for {file_sys.name!r}: {caught}')
+            subdirs = UserNotifier._list_group_directory_names(file_sys)
+            if subdirs is None:
                 continue
 
             unmatched = sorted(subdirs - resolved_groups)

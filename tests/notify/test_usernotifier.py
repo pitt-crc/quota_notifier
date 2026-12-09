@@ -139,9 +139,14 @@ class GetUsersFromMultipleFilesystems(DefaultSetupTeardown, TestCase):
         self.addCleanup(setattr, VastApiQuota, '_cached_quotas', None)
 
     def test_secondary_group_member_discovered(self) -> None:
-        """Test a user listed only as a secondary (``gr_mem``) member of a project group is discovered"""
+        """Test a user listed only as a secondary (``gr_mem``) member of a project group is discovered
 
-        VastApiQuota._cached_quotas[f'{self.group_dir.name}/project-group'] = (10, 100)
+        The group is a real directory under the generic mount with no VAST
+        quota record at all - matching a ``generic``/``vast`` file system,
+        whose quota is read via ``statvfs`` and never via the VAST API.
+        """
+
+        (Path(self.group_dir.name) / 'project-group').mkdir()
 
         fake_group = SimpleNamespace(gr_mem=['root'])
         with patch('quota_notifier.shell.grp.getgrnam', return_value=fake_group):
@@ -150,15 +155,44 @@ class GetUsersFromMultipleFilesystems(DefaultSetupTeardown, TestCase):
         self.assertIn('root', usernames)
         self.assertIn(self.ihome_user, usernames)
 
-    def test_ignores_group_paths_with_extra_depth(self) -> None:
-        """Test a path deeper than ``<group>`` under a generic/vast mount is not treated as a group"""
+    def test_user_with_only_generic_storage_is_discovered(self) -> None:
+        """Test a user with no ihome/vast allocation, only generic-filesystem storage, is still discovered
 
-        VastApiQuota._cached_quotas[f'{self.group_dir.name}/not-a-group/subdir'] = (10, 100)
+        Under the old ``getpwall()`` model this was covered implicitly by
+        enumerating every account. Under VAST-derived discovery, this user
+        has no ihome quota path at all - they must be found purely via the
+        generic mount's directory listing and group membership expansion.
+        """
+
+        (Path(self.group_dir.name) / 'generic-only-group').mkdir()
+
+        fake_group = SimpleNamespace(gr_mem=['root'])
+        with patch('quota_notifier.shell.grp.getgrnam', return_value=fake_group):
+            usernames = {user.username for user in UserNotifier().get_users()}
+
+        self.assertIn('root', usernames)
+
+    def test_ignores_files_directly_under_mount(self) -> None:
+        """Test a plain file directly under a generic/vast mount is not treated as a group"""
+
+        (Path(self.group_dir.name) / 'not-a-group.txt').touch()
 
         with patch('quota_notifier.shell.grp.getgrnam') as mock_getgrnam:
             UserNotifier().get_users()
 
         mock_getgrnam.assert_not_called()
+
+    def test_group_discovery_does_not_use_getpwall(self) -> None:
+        """Test generic/vast group-member discovery never falls back to a full passwd enumeration"""
+
+        (Path(self.group_dir.name) / 'project-group').mkdir()
+
+        fake_group = SimpleNamespace(gr_mem=['root'])
+        with patch('quota_notifier.shell.grp.getgrnam', return_value=fake_group), \
+                patch('quota_notifier.shell.pwd.getpwall') as mock_getpwall:
+            UserNotifier().get_users()
+
+        mock_getpwall.assert_not_called()
 
     def test_primary_group_member_prevents_orphan_warning(self) -> None:
         """Test a project group with only primary-GID members is not flagged as orphaned
@@ -170,13 +204,35 @@ class GetUsersFromMultipleFilesystems(DefaultSetupTeardown, TestCase):
 
         ihome_user_group = User(self.ihome_user).group
         (Path(self.group_dir.name) / ihome_user_group).mkdir()
-        VastApiQuota._cached_quotas[f'{self.group_dir.name}/{ihome_user_group}'] = (10, 100)
 
         with patch('quota_notifier.shell.grp.getgrnam', side_effect=KeyError('no such group')):
             users = UserNotifier().get_users()
 
         with self.assertNoLogs(level='WARNING'):
             UserNotifier._audit_group_directories(users)
+
+    def test_group_directory_without_quota_record_still_discovered(self) -> None:
+        """Test group-member discovery depends on the directory existing, not on a VAST quota record
+
+        ``generic``/``vast`` quota computation reads the filesystem directly
+        via ``statvfs`` (see ``GenericQuota``/``VastBackedQuota.get_quota``)
+        - it never consults the bulk VAST API quota-record cache, which is
+        only wired up for ``ihome``. A group directory with no quota record
+        in that cache can still have a real, enforced quota at the
+        filesystem level, so its members must still be discovered. This is
+        also what keeps discovery consistent with ``_audit_group_directories``,
+        which already flags orphaned directories based on directory listing
+        alone, independent of any quota record.
+        """
+
+        (Path(self.group_dir.name) / 'no-quota-record-group').mkdir()
+        # Deliberately no VastApiQuota._cached_quotas entry for this group
+
+        fake_group = SimpleNamespace(gr_mem=['root'])
+        with patch('quota_notifier.shell.grp.getgrnam', return_value=fake_group):
+            usernames = {user.username for user in UserNotifier().get_users()}
+
+        self.assertIn('root', usernames)
 
 
 class GetUserQuotas(DefaultSetupTeardown, TestCase):
