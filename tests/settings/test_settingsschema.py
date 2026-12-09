@@ -40,6 +40,38 @@ class FileSystemValidation(DefaultSetupTeardown, TestCase):
         self.assertEqual(valid_input, returned_value)
 
 
+class MaxUserCountDropFractionValidation(DefaultSetupTeardown, TestCase):
+    """Test validation for the ``max_user_count_drop_fraction`` field"""
+
+    def test_default_value(self) -> None:
+        """Test the default drop fraction is 10%"""
+
+        self.assertEqual(0.10, SettingsSchema().max_user_count_drop_fraction)
+
+    def test_error_on_zero(self) -> None:
+        """Test a ``ValueError`` is raised for a value of zero"""
+
+        with self.assertRaisesRegex(ValueError, 'max_user_count_drop_fraction'):
+            SettingsSchema(max_user_count_drop_fraction=0)
+
+    def test_error_on_one(self) -> None:
+        """Test a ``ValueError`` is raised for a value of one"""
+
+        with self.assertRaisesRegex(ValueError, 'max_user_count_drop_fraction'):
+            SettingsSchema(max_user_count_drop_fraction=1)
+
+    def test_error_on_out_of_range(self) -> None:
+        """Test a ``ValueError`` is raised for a value outside 0-1"""
+
+        with self.assertRaisesRegex(ValueError, 'max_user_count_drop_fraction'):
+            SettingsSchema(max_user_count_drop_fraction=1.5)
+
+    def test_valid_value_accepted(self) -> None:
+        """Test a valid fractional value is accepted"""
+
+        self.assertEqual(0.25, SettingsSchema(max_user_count_drop_fraction=0.25).max_user_count_drop_fraction)
+
+
 class DefaultDBUrl(DefaultSetupTeardown, TestCase):
     """Tests for the default database path"""
 

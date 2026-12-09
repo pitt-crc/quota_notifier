@@ -4,6 +4,7 @@ import os
 import pwd
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
@@ -74,8 +75,8 @@ class GetUsersFromVastQuotas(DefaultSetupTeardown, TestCase):
 
         self.existing_user = os.getenv('USER')
         VastApiQuota._cached_quotas = {
-            f'{self.ihome_dir.name}/{self.existing_user}': (10, 100),
-            f'{self.ihome_dir.name}/this-user-should-not-exist': (10, 100),
+            f'{self.ihome_dir.name}/somegroup/{self.existing_user}': (10, 100),
+            f'{self.ihome_dir.name}/somegroup/this-user-should-not-exist': (10, 100),
         }
         self.addCleanup(setattr, VastApiQuota, '_cached_quotas', None)
 
@@ -92,6 +93,90 @@ class GetUsersFromVastQuotas(DefaultSetupTeardown, TestCase):
         all_usernames = {entry.pw_name for entry in pwd.getpwall()}
         returned_usernames = {user.username for user in UserNotifier().get_users()}
         self.assertEqual(all_usernames, returned_usernames)
+
+    def test_ignores_paths_with_wrong_depth(self) -> None:
+        """Test only a path exactly two levels under the mount (``<group>/<username>``) is a candidate
+
+        A deeper path (e.g. a file or dotfile inside a user's home) or a
+        shallower path (missing the group component) must not be mistaken
+        for a username, even when its final path segment happens to match a
+        real, resolvable account.
+        """
+
+        # Deeper than <group>/<username>: a file/subdirectory inside a home directory
+        VastApiQuota._cached_quotas[f'{self.ihome_dir.name}/somegroup/subdir/root'] = (10, 100)
+        # Shallower than <group>/<username>: missing the group component
+        VastApiQuota._cached_quotas[f'{self.ihome_dir.name}/root'] = (10, 100)
+
+        usernames = {user.username for user in UserNotifier().get_users()}
+        self.assertNotIn('root', usernames)
+        self.assertIn(self.existing_user, usernames)
+
+
+class GetUsersFromMultipleFilesystems(DefaultSetupTeardown, TestCase):
+    """Test ``get_users`` expands ``generic``/``vast`` project groups to their members"""
+
+    def setUp(self) -> None:
+        """Configure an ``ihome`` and a ``generic`` file system backed by fake VAST quota data"""
+
+        ApplicationSettings.reset_defaults()
+
+        self.ihome_dir = TemporaryDirectory()
+        self.addCleanup(self.ihome_dir.cleanup)
+        self.group_dir = TemporaryDirectory()
+        self.addCleanup(self.group_dir.cleanup)
+
+        self.ihome_file_system = FileSystemSchema(
+            name='ihome', path=self.ihome_dir.name, type='ihome', thresholds=[50])
+        self.group_file_system = FileSystemSchema(
+            name='ix', path=self.group_dir.name, type='generic', thresholds=[50])
+        ApplicationSettings.set(
+            file_systems=[self.ihome_file_system, self.group_file_system],
+            uid_blacklist=set(), gid_blacklist=set())
+
+        self.ihome_user = os.getenv('USER')
+        VastApiQuota._cached_quotas = {f'{self.ihome_dir.name}/somegroup/{self.ihome_user}': (10, 100)}
+        self.addCleanup(setattr, VastApiQuota, '_cached_quotas', None)
+
+    def test_secondary_group_member_discovered(self) -> None:
+        """Test a user listed only as a secondary (``gr_mem``) member of a project group is discovered"""
+
+        VastApiQuota._cached_quotas[f'{self.group_dir.name}/project-group'] = (10, 100)
+
+        fake_group = SimpleNamespace(gr_mem=['root'])
+        with patch('quota_notifier.shell.grp.getgrnam', return_value=fake_group):
+            usernames = {user.username for user in UserNotifier().get_users()}
+
+        self.assertIn('root', usernames)
+        self.assertIn(self.ihome_user, usernames)
+
+    def test_ignores_group_paths_with_extra_depth(self) -> None:
+        """Test a path deeper than ``<group>`` under a generic/vast mount is not treated as a group"""
+
+        VastApiQuota._cached_quotas[f'{self.group_dir.name}/not-a-group/subdir'] = (10, 100)
+
+        with patch('quota_notifier.shell.grp.getgrnam') as mock_getgrnam:
+            UserNotifier().get_users()
+
+        mock_getgrnam.assert_not_called()
+
+    def test_primary_group_member_prevents_orphan_warning(self) -> None:
+        """Test a project group with only primary-GID members is not flagged as orphaned
+
+        No ``gr_mem`` entries exist for the group - its only member is
+        discoverable because they already have an ihome allocation whose
+        path encodes this same primary group.
+        """
+
+        ihome_user_group = User(self.ihome_user).group
+        (Path(self.group_dir.name) / ihome_user_group).mkdir()
+        VastApiQuota._cached_quotas[f'{self.group_dir.name}/{ihome_user_group}'] = (10, 100)
+
+        with patch('quota_notifier.shell.grp.getgrnam', side_effect=KeyError('no such group')):
+            users = UserNotifier().get_users()
+
+        with self.assertNoLogs(level='WARNING'):
+            UserNotifier._audit_group_directories(users)
 
 
 class GetUserQuotas(DefaultSetupTeardown, TestCase):
@@ -191,6 +276,51 @@ class UserCountIsSane(DefaultSetupTeardown, TestCase):
         self.assertEqual(100, ApplicationSettings.get('min_user_count'))
 
 
+class UserCountDroppedTooMuch(DefaultSetupTeardown, TestCase):
+    """Test the ``_user_count_dropped_too_much`` method"""
+
+    def setUp(self) -> None:
+        """Run tests against a temporary database in memory"""
+
+        ApplicationSettings.reset_defaults()
+        ApplicationSettings.set(db_url='sqlite:///:memory:', max_user_count_drop_fraction=0.10)
+        DBConnection.configure('sqlite:///:memory:')
+
+    def seed_known_users(self, count: int) -> None:
+        """Populate the ``known_user`` table with ``count`` fake usernames"""
+
+        with DBConnection.session() as session:
+            for i in range(count):
+                session.add(KnownUser(username=f'user{i}'))
+            session.commit()
+
+    def test_no_baseline_never_drops(self) -> None:
+        """Test the check passes when there is no known-user history yet (e.g. first run)"""
+
+        self.assertFalse(UserNotifier._user_count_dropped_too_much([]))
+
+    def test_small_drop_within_tolerance(self) -> None:
+        """Test a drop within the configured fraction does not trigger an abort"""
+
+        self.seed_known_users(100)
+        users = [User(f'user{i}') for i in range(95)]  # 5% drop
+        self.assertFalse(UserNotifier._user_count_dropped_too_much(users))
+
+    def test_large_drop_exceeds_tolerance(self) -> None:
+        """Test a drop beyond the configured fraction triggers an abort"""
+
+        self.seed_known_users(100)
+        users = [User(f'user{i}') for i in range(80)]  # 20% drop
+        self.assertTrue(UserNotifier._user_count_dropped_too_much(users))
+
+    def test_growing_user_count_never_drops(self) -> None:
+        """Test a growing user count never triggers an abort"""
+
+        self.seed_known_users(100)
+        users = [User(f'user{i}') for i in range(150)]
+        self.assertFalse(UserNotifier._user_count_dropped_too_much(users))
+
+
 class SendNotificationsFailClosed(DefaultSetupTeardown, TestCase):
     """Test ``send_notifications`` aborts without side effects when too few users are discovered"""
 
@@ -249,6 +379,59 @@ class SendNotificationsFailClosed(DefaultSetupTeardown, TestCase):
             UserNotifier().send_notifications()
 
         self.assertEqual(10, mock_notify_user.call_count)
+
+
+class SendNotificationsAbortsOnSharpDrop(DefaultSetupTeardown, TestCase):
+    """Test ``send_notifications`` aborts when the user count drops sharply vs. the known-user baseline"""
+
+    def setUp(self) -> None:
+        """Configure a minimal, in-memory application with a pre-seeded known-user baseline"""
+
+        ApplicationSettings.reset_defaults()
+        ApplicationSettings.set(
+            db_url='sqlite:///:memory:', min_user_count=1, max_user_count_drop_fraction=0.10)
+        DBConnection.configure('sqlite:///:memory:')
+
+        self.mock_file_system = FileSystemSchema(name='test', path='/', type='generic', thresholds=[50])
+        ApplicationSettings.set(file_systems=[self.mock_file_system])
+
+        with DBConnection.session() as session:
+            for i in range(100):
+                session.add(KnownUser(username=f'user{i}'))
+            session.commit()
+
+    @patch('quota_notifier.notify.UserNotifier.notify_user')
+    @patch('quota_notifier.notify.UserNotifier.get_users', return_value=[User(f'user{i}') for i in range(80)])
+    def test_no_side_effects_on_sharp_drop(self, mock_get_users, mock_notify_user) -> None:
+        """Test no notifications, DB writes, or baseline updates happen when the drop exceeds the threshold"""
+
+        UserNotifier().send_notifications()
+
+        mock_notify_user.assert_not_called()
+        with DBConnection.session() as session:
+            self.assertEqual([], session.execute(select(Notification)).scalars().all())
+            # The known_user baseline itself must be untouched by an aborted run
+            self.assertEqual(100, len(session.execute(select(KnownUser)).scalars().all()))
+
+    @patch('quota_notifier.notify.logging.getLogger')
+    @patch('quota_notifier.notify.UserNotifier.get_users', return_value=[User(f'user{i}') for i in range(80)])
+    def test_admin_notified_when_configured(self, mock_get_users, mock_get_logger) -> None:
+        """Test a critical admin notification is issued when admin emails are configured"""
+
+        ApplicationSettings.set(admin_emails=['admin@example.com'])
+        UserNotifier().send_notifications()
+
+        mock_get_logger.assert_any_call('smtp_logger')
+        mock_get_logger.return_value.critical.assert_called()
+
+    @patch('quota_notifier.notify.UserNotifier.get_users', return_value=[User(f'user{i}') for i in range(95)])
+    def test_run_proceeds_within_tolerance(self, mock_get_users) -> None:
+        """Test the run proceeds normally when the drop is within the configured tolerance"""
+
+        with patch('quota_notifier.notify.UserNotifier.notify_user') as mock_notify_user:
+            UserNotifier().send_notifications()
+
+        self.assertEqual(95, mock_notify_user.call_count)
 
 
 class AuditGroupDirectories(DefaultSetupTeardown, TestCase):
@@ -362,7 +545,7 @@ class SendNotificationsIhomeDiscovery(DefaultSetupTeardown, TestCase):
 
         mock_client = MagicMock()
         mock_client.quotas.get.return_value = [
-            {'path': f'{self.ihome_dir.name}/{self.existing_user}', 'hard_limit': 100, 'used_capacity': 10},
+            {'path': f'{self.ihome_dir.name}/somegroup/{self.existing_user}', 'hard_limit': 100, 'used_capacity': 10},
         ]
         mock_get_client.return_value = mock_client
 

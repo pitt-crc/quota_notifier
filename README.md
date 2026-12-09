@@ -93,6 +93,7 @@ Run `notifier --help` for the full argument list.
 | `gid_blacklist`    | `[0]`                                 | Do not notify groups with these GID values.                                                         |
 | `disk_timeout`     | `30`                                  | Give up on checking a file system after this many seconds.                                          |
 | `min_user_count`   | `100`                                 | Abort the run (no notifications, no database changes) if fewer users than this are discovered.      |
+| `max_user_count_drop_fraction` | `0.10`                    | Abort the run if the discovered user count drops by more than this fraction vs. the known-user baseline. |
 | `log_level`        | `INFO`                                | Application logging level. One of `DEBUG`, `INFO`, `WARNING`, or `ERROR`.                           |
 | `log_path`         |                                       | Optionally log application events to a file.                                                        |
 | `smtp_host`        | System default                        | Name of the SMTP host server.                                                                       |
@@ -164,21 +165,38 @@ The default value for both options is `[0]`, which excludes the `root` user and 
 ### User Discovery
 
 When one or more `ihome` file systems are configured, the list of users to check is
-derived from the bulk VAST quota data fetched for those file systems (each quota path
-looks like `/ihome/<group>/<username>`) rather than a full passwd/group enumeration.
-Each candidate username is then resolved individually via a targeted `getpwnam` lookup.
-Neither step requires SSSD `enumerate = True`, so sites that rely entirely on `ihome`
-for user home directories can safely disable enumeration.
+derived from the bulk VAST quota data fetched for those file systems rather than a full
+passwd/group enumeration:
+
+- Each `ihome` quota path (`/ihome/<group>/<username>`) directly encodes a
+  (group, username) pair, giving user-level candidates for free. Only a path exactly
+  two levels below the mount counts as a candidate - a quota record deeper than that
+  (a file or dotfile inside a user's home directory) is not mistaken for a username.
+- Each `generic`/`vast` quota path is group-keyed (`/<mount>/<group>`, exactly one level
+  below the mount - which notify based on a user's primary group matching a project
+  directory). Each such group is expanded to its members via a single, targeted
+  `getgrnam` lookup (its `gr_mem` list).
+- Every candidate username is resolved individually via a targeted `getpwnam` lookup. A
+  name that fails to resolve is logged at `DEBUG` (not `WARNING`) - this is routine and
+  high-volume, since storage paths commonly include former users' lingering
+  directories, dotfiles, and shared/infra directories that were never usernames.
+
+None of these steps requires SSSD `enumerate = True`, so sites that rely on `ihome` and
+VAST-backed project storage can safely disable enumeration.
 
 This has a few consequences worth knowing about:
 
 - A user with no `ihome` quota record (yet) will not be discovered at all, for any
   configured file system - not just `ihome`. Verify that every account you expect to
   be checked has an `ihome` allocation before disabling enumeration.
-- For `generic`/`vast` file systems (which notify based on a user's primary group
-  matching a project directory), a project directory whose group has no discovered
-  member logs a `WARNING` naming the orphaned directory, rather than silently never
-  notifying anyone for it.
+- `gr_mem` only reflects explicit/secondary group membership, not users whose *primary*
+  group matches - there is no NSS lookup for "all users with this GID" short of a full
+  enumeration. A primary-group member is still discovered if they also have an `ihome`
+  allocation (their `ihome` path already encodes that same primary group), but a
+  primary-group member with **no** `ihome` allocation and **no** secondary membership
+  cannot be discovered this way. A project directory with no discovered member at all -
+  whether from this residual gap or any other cause - logs a `WARNING` naming the
+  orphaned directory, rather than silently never notifying anyone for it.
 - A previously-discovered, still-valid user account that drops out of the current
   run's list (without having been deleted) logs a `WARNING`, since this usually points
   to missing/stale quota data rather than a real change in the user population.
@@ -202,6 +220,16 @@ is sent to `admin_emails` if configured. Set `min_user_count` to match the small
 user count you would ever expect on a healthy system - when using VAST-derived
 discovery, that's closer to your `ihome` user population than your full passwd
 enumeration count.
+
+`min_user_count` only catches near-total failure - a *partial* resolution failure (e.g.
+some lookups failing against a cold VAST/SSSD cache) can still discover thousands of
+users and sail right past a floor of 100 while silently missing a large fraction of the
+real population. To catch this, the notifier also compares the current run's discovered
+count against a trailing baseline it maintains across runs, and applies the same
+abort - no notifications, no database changes, optional admin `CRITICAL` - if the count
+drops by more than `max_user_count_drop_fraction` (default `10%`) relative to that
+baseline. The first run after enabling this (or after a long gap) has no baseline yet,
+so it always passes through this check.
 
 ### Email Template
 

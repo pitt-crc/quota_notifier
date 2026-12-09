@@ -135,6 +135,15 @@ class SettingsSchema(BaseSettings):
             'than this many users are discovered. Guards against a degraded identity backend '
             '(e.g. an empty SSSD enumeration cache) silently producing a near-empty user list.'))
 
+    max_user_count_drop_fraction: float = Field(
+        title='Maximum Allowed User Count Drop',
+        default=0.10,
+        description=(
+            'Abort the run (without sending notifications or writing to the database) if the '
+            'number of discovered users drops by more than this fraction relative to the trailing '
+            'known-user baseline. Complements `min_user_count`, which only catches near-total '
+            'enumeration failure and would miss a partial resolution failure.'))
+
     # Settings for application logging
     log_level: Literal['DEBUG', 'INFO', 'WARNING', 'ERROR'] = Field(
         title='Logging Level',
@@ -221,6 +230,26 @@ class SettingsSchema(BaseSettings):
         title='Debug Mode',
         default=False,
         description='Disable database commits and email notifications. Useful for development and testing.')
+
+    @field_validator('max_user_count_drop_fraction')
+    @classmethod
+    def validate_max_user_count_drop_fraction(cls, value: float) -> float:
+        """Ensure the configured drop fraction is between 0 and 1 (exclusive)
+
+        Args:
+            value: The drop fraction to validate
+
+        Returns:
+            The validated drop fraction
+
+        Raises:
+            ValueError: If the value is not strictly between 0 and 1
+        """
+
+        if not 0 < value < 1:
+            raise ValueError(f'`max_user_count_drop_fraction` must be between 0 and 1 (exclusive), got {value}')
+
+        return value
 
     @field_validator('file_systems')
     @classmethod

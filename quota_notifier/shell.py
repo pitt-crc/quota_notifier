@@ -95,7 +95,11 @@ class User:
             pwd.getpwnam(username)
 
         except KeyError:
-            logging.warning(f'Skipping candidate user {username!r}: no matching account found')
+            # High volume and non-actionable: candidate usernames are derived from
+            # storage paths, which routinely include former users' lingering
+            # directories, dotfiles, and shared/infra directories that were never
+            # usernames to begin with.
+            logging.debug(f'Skipping candidate user {username!r}: no matching account found')
             return None
 
         return cls(username)
@@ -156,3 +160,28 @@ class User:
         """Return the parent object's username"""
 
         return self.username
+
+
+def group_secondary_members(group_name: str) -> set[str]:
+    """Return usernames explicitly listed as members of the given group
+
+    This does not include users whose *primary* group is ``group_name`` -
+    POSIX/LDAP primary group membership is not exposed via ``gr_mem``, only
+    explicit/secondary membership. Performs a single, targeted
+    ``grp.getgrnam`` lookup, so it does not require full group enumeration
+    (SSSD ``enumerate = True``).
+
+    Args:
+        group_name: Name of the group to look up
+
+    Returns:
+        A set of usernames listed as secondary members of the group, or an
+        empty set if no matching group exists
+    """
+
+    try:
+        return set(grp.getgrnam(group_name).gr_mem)
+
+    except KeyError:
+        logging.debug(f'No matching group found for {group_name!r}')
+        return set()

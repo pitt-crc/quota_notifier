@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
-from quota_notifier.shell import User
+from quota_notifier.shell import User, group_secondary_members
 
 
 class UserInfo(TestCase):
@@ -84,6 +84,21 @@ class FromNameIfExists(TestCase):
 
         self.assertIsNone(User.from_name_if_exists('this-user-should-not-exist'))
 
+    def test_logs_debug_not_warning_for_missing_user(self) -> None:
+        """Test a missing candidate is logged at DEBUG, not WARNING
+
+        Candidate usernames are derived from storage paths, so a miss is a
+        high-volume, non-actionable condition (a former user's lingering
+        directory, a dotfile, a shared/infra directory) rather than
+        something an admin needs to see.
+        """
+
+        with self.assertLogs(level='DEBUG') as captured:
+            User.from_name_if_exists('this-user-should-not-exist')
+
+        self.assertTrue(any(record.levelname == 'DEBUG' for record in captured.records))
+        self.assertFalse(any(record.levelname == 'WARNING' for record in captured.records))
+
 
 class StringRepresentation(TestCase):
     """Test casting User objects as strings"""
@@ -108,3 +123,29 @@ class Equality(TestCase):
         """Test users with the different usernames are not equal"""
 
         self.assertFalse(User('user1') == User('user2'))
+
+
+class GroupSecondaryMembers(TestCase):
+    """Test the ``group_secondary_members`` function"""
+
+    def test_returns_gr_mem(self) -> None:
+        """Test the function returns the group's ``gr_mem`` entries as a set"""
+
+        real_group = grp.getgrgid(User('root').gid).gr_name
+        self.assertEqual(set(grp.getgrnam(real_group).gr_mem), group_secondary_members(real_group))
+
+    def test_missing_group_returns_empty_set(self) -> None:
+        """Test an empty set (not a raise) is returned for a group that does not exist"""
+
+        self.assertEqual(set(), group_secondary_members('this-group-should-not-exist'))
+
+    def test_does_not_include_primary_members(self) -> None:
+        """Test a user whose primary (not secondary) group matches is not returned
+
+        ``gr_mem`` only reflects explicit/secondary membership - this is
+        exactly why primary-group members need a different discovery path.
+        """
+
+        fake_group = type('FakeGroup', (), {'gr_mem': []})()
+        with patch('grp.getgrnam', return_value=fake_group):
+            self.assertEqual(set(), group_secondary_members('some-group'))

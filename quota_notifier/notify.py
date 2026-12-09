@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 from .disk_utils import AbstractQuota, BeeGFSQuota, QuotaFactory, VastApiQuota
 from .orm import DBConnection, KnownUser, Notification
 from .settings import ApplicationSettings
-from .shell import User
+from .shell import User, group_secondary_members
 
 DEFAULT_TEMPLATE_PATH = Path(__file__).parent / 'data' / 'template.html'
 CUSTOM_TEMPLATE_PATH = Path('/etc/notifier/template.html')
@@ -113,17 +113,53 @@ class UserNotifier:
         return allowed_users
 
     @staticmethod
+    def _relative_to_mount(path: str, mount: str) -> Optional[str]:
+        """Return ``path`` relative to ``mount``, or ``None`` if ``path`` is not under ``mount``
+
+        Args:
+            path: An absolute path string
+            mount: An absolute mount path string with no trailing slash
+
+        Returns:
+            The relative path (possibly empty), or ``None`` if not under ``mount``
+        """
+
+        if path == mount:
+            return ''
+
+        if path.startswith(f'{mount}/'):
+            return path[len(mount) + 1:]
+
+        return None
+
+    @staticmethod
     def _candidate_users() -> Iterator[User]:
         """Return candidate users to evaluate for quota notifications
 
         When at least one ``ihome`` file system is configured, candidates are
-        derived from cached VAST quota paths (e.g. ``/ihome/<group>/<username>``)
-        and resolved individually via ``pwd.getpwnam``. This avoids the full
-        passwd/group enumeration performed by ``User.iter_all_users``, which
-        requires SSSD ``enumerate = True`` and does not scale well against
-        large directory services.
+        derived from cached VAST quota data rather than a full passwd/group
+        enumeration (``User.iter_all_users``), which requires SSSD
+        ``enumerate = True`` and does not scale well against large directory
+        services:
 
-        Otherwise, falls back to a full enumeration via ``User.iter_all_users``.
+        - ``ihome`` quota paths directly encode (group, username) pairs
+          (``/ihome/<group>/<username>``), giving user candidates for free.
+          Only a path exactly two levels below the mount counts - deeper
+          paths are files/subdirectories inside a user's home, not usernames.
+        - ``generic``/``vast`` quota paths are group-keyed
+          (``/<mount>/<group>``, exactly one level below the mount). Each
+          such group is expanded to its members via a single, targeted
+          ``getgrnam`` lookup (secondary/``gr_mem`` members). Primary-group
+          members are not looked up separately - ``gr_mem`` never includes
+          them - but any primary-group member who also has an ihome
+          allocation is already in the candidate pool from the first step,
+          since their ihome path encodes that same primary group. A primary
+          member with *no* ihome allocation and *no* secondary membership
+          cannot be discovered without a full enumeration; see
+          ``_audit_group_directories``, which flags this residual case.
+
+        Falls back to a full enumeration via ``User.iter_all_users`` only
+        when no ``ihome`` file system is configured at all.
 
         Yields:
             Resolved ``User`` instances
@@ -135,15 +171,34 @@ class UserNotifier:
             yield from User.iter_all_users()
             return
 
-        usernames = set()
-        for quota_path in VastApiQuota.cached_paths():
-            if any(quota_path == mount or quota_path.startswith(f'{mount}/') for mount in ihome_mounts):
-                usernames.add(Path(quota_path).name)
+        group_mounts = [str(fs.path).rstrip('/') for fs in file_systems if fs.type in ('generic', 'vast')]
 
-        for username in usernames:
+        ihome_usernames = set()
+        candidate_groups = set()
+        for quota_path in VastApiQuota.cached_paths():
+            for mount in ihome_mounts:
+                relative = UserNotifier._relative_to_mount(quota_path, mount)
+                if relative and relative.count('/') == 1:
+                    ihome_usernames.add(relative.rsplit('/', 1)[1])
+
+            for mount in group_mounts:
+                relative = UserNotifier._relative_to_mount(quota_path, mount)
+                if relative and '/' not in relative:
+                    candidate_groups.add(relative)
+
+        resolved_users = {}
+        for username in ihome_usernames:
             user = User.from_name_if_exists(username)
             if user is not None:
-                yield user
+                resolved_users[username] = user
+
+        for group in candidate_groups:
+            for username in group_secondary_members(group) - resolved_users.keys():
+                user = User.from_name_if_exists(username)
+                if user is not None:
+                    resolved_users[username] = user
+
+        yield from resolved_users.values()
 
     @staticmethod
     def _id_in_blacklist(id_value: int, blacklist: Set[Union[int, Tuple[int, int]]]) -> bool:
@@ -191,6 +246,44 @@ class UserNotifier:
             return False
 
         return True
+
+    @staticmethod
+    def _user_count_dropped_too_much(users: Collection[User]) -> bool:
+        """Return whether the discovered user count has dropped too far from the known-user baseline
+
+        The flat ``min_user_count`` floor only catches near-total enumeration
+        failure. A partial resolution failure (e.g. some lookups failing
+        against a cold VAST/SSSD cache) can still discover thousands of users
+        and sail past that floor while silently missing a large fraction of
+        the real population. This compares the current run against the
+        trailing baseline recorded in ``known_user`` and flags a drop larger
+        than the configured ``max_user_count_drop_fraction``.
+
+        Args:
+            users: The users discovered for this run
+
+        Returns:
+            Whether the drop exceeds the configured fraction (the run should abort)
+        """
+
+        with DBConnection.session() as session:
+            baseline = len(session.execute(select(KnownUser)).scalars().all())
+
+        if not baseline:
+            # No history yet to compare against (e.g. first run)
+            return False
+
+        max_drop_fraction = ApplicationSettings.get('max_user_count_drop_fraction')
+        drop_fraction = (baseline - len(users)) / baseline
+        if drop_fraction > max_drop_fraction:
+            logging.getLogger('console_logger').error(
+                f'Discovered user count ({len(users)}) is {drop_fraction:.0%} below the trailing '
+                f'baseline of {baseline} (see the `max_user_count_drop_fraction` setting, currently '
+                f'{max_drop_fraction:.0%}). This usually indicates a partial identity-backend or '
+                'quota-data resolution failure rather than a genuine drop in user population.')
+            return True
+
+        return False
 
     @staticmethod
     def _audit_group_directories(users: Collection[User]) -> None:
@@ -442,6 +535,17 @@ class UserNotifier:
                     'See the application logs for details. This likely indicates a degraded '
                     'identity backend rather than a genuine drop in user population. No '
                     'notifications were sent and no database changes were made.'
+                )
+
+            return
+
+        if self._user_count_dropped_too_much(users):
+            if ApplicationSettings.get('admin_emails'):
+                logging.getLogger('smtp_logger').critical(
+                    'Quota notifier aborted: the discovered user count dropped sharply relative to '
+                    'the trailing baseline. See the application logs for details. This likely '
+                    'indicates a partial resolution failure rather than a genuine drop in user '
+                    'population. No notifications were sent and no database changes were made.'
                 )
 
             return
