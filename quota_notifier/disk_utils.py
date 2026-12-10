@@ -397,6 +397,20 @@ class VastApiQuota(AbstractQuota):
         logging.debug(f'Cached {len(cached_quotas)} quotas from the VAST API')
         cls._cached_quotas = cached_quotas
 
+    @classmethod
+    def cached_paths(cls) -> tuple[str, ...]:
+        """Return the file system paths covered by the current quota cache
+
+        Used to derive candidate usernames for file systems whose quota path
+        encodes the user it belongs to (e.g. ``/ihome/<group>/<username>``),
+        without requiring a full passwd/group enumeration.
+
+        Returns:
+            A tuple of cached quota path strings, or an empty tuple if no quotas are cached
+        """
+
+        return tuple((cls._cached_quotas or {}).keys())
+
 
 class QuotaFactory:
     """Factory object for dynamically creating quota instances of different types"""

@@ -65,10 +65,44 @@ class User:
 
     @classmethod
     def iter_all_users(cls) -> Iterator[User]:
-        """Iterable over user objects for all users on the system"""
+        """Iterable over user objects for all users on the system
+
+        This requires a full passwd/group enumeration (e.g. SSSD
+        ``enumerate = True``), which does not scale well against large
+        directory services. Prefer ``from_name_if_exists`` when a list of
+        candidate usernames is already known.
+        """
 
         for user_entry in pwd.getpwall():
             yield cls(user_entry.pw_name)
+
+    @classmethod
+    def from_name_if_exists(cls, username: str) -> Optional[User]:
+        """Return a ``User`` instance for the given username if a matching account exists
+
+        Unlike ``iter_all_users``, this performs a single, targeted lookup via
+        ``pwd.getpwnam`` and does not require passwd/group enumeration, so it
+        resolves correctly even when SSSD enumeration is disabled.
+
+        Args:
+            username: The username to resolve
+
+        Returns:
+            A ``User`` instance, or ``None`` if no matching account exists
+        """
+
+        try:
+            pwd.getpwnam(username)
+
+        except KeyError:
+            # High volume and non-actionable: candidate usernames are derived from
+            # storage paths, which routinely include former users' lingering
+            # directories, dotfiles, and shared/infra directories that were never
+            # usernames to begin with.
+            logging.debug(f'Skipping candidate user {username!r}: no matching account found')
+            return None
+
+        return cls(username)
 
     @property
     def username(self) -> str:
@@ -77,10 +111,27 @@ class User:
         return self._username
 
     @property
-    def group(self) -> str:
-        """Fetch and return the users group name"""
+    def group(self) -> Optional[str]:
+        """Fetch and return the users group name
 
-        return grp.getgrgid(self.gid).gr_name
+        Returns:
+            The name of the user's primary group, or ``None`` if the group
+            cannot be resolved (e.g. a transient LDAP flap or a deleted group)
+        """
+
+        try:
+            gid = self.gid
+
+        except KeyError:
+            logging.warning(f'Could not resolve a primary group id for {self.username}')
+            return None
+
+        try:
+            return grp.getgrgid(gid).gr_name
+
+        except KeyError:
+            logging.warning(f'Could not resolve group name for gid {gid} ({self.username})')
+            return None
 
     @property
     def uid(self) -> int:
@@ -109,3 +160,49 @@ class User:
         """Return the parent object's username"""
 
         return self.username
+
+
+def group_secondary_members(group_name: str) -> set[str]:
+    """Return usernames explicitly listed as members of the given group
+
+    This does not include users whose *primary* group is ``group_name`` -
+    POSIX/LDAP primary group membership is not exposed via ``gr_mem``, only
+    explicit/secondary membership. Performs a single, targeted
+    ``grp.getgrnam`` lookup, so it does not require full group enumeration
+    (SSSD ``enumerate = True``).
+
+    Args:
+        group_name: Name of the group to look up
+
+    Returns:
+        A set of usernames listed as secondary members of the group, or an
+        empty set if no matching group exists
+    """
+
+    try:
+        return set(grp.getgrnam(group_name).gr_mem)
+
+    except KeyError:
+        logging.debug(f'No matching group found for {group_name!r}')
+        return set()
+
+
+def group_exists(group_name: str) -> bool:
+    """Return whether a group with the given name exists
+
+    A single, targeted ``grp.getgrnam`` lookup - does not require group
+    enumeration and needs no filesystem access to any directory.
+
+    Args:
+        group_name: Name of the group to check
+
+    Returns:
+        Whether a matching group exists
+    """
+
+    try:
+        grp.getgrnam(group_name)
+        return True
+
+    except KeyError:
+        return False

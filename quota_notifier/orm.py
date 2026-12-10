@@ -55,6 +55,26 @@ class Notification(Base):
         raise ValueError(f'Value for {key} column must be between 0 and 100 (got {value}).')
 
 
+class KnownUser(Base):
+    """Usernames discovered by a previous, successful notifier run
+
+    Used to detect when a previously-covered, still-valid user account drops
+    out of the discovered user list - which (unlike a deleted account) likely
+    indicates a problem with the underlying user-discovery data (e.g. missing
+    or stale VAST quota records) rather than a legitimate change in the user
+    population.
+
+    Fields:
+      - username   (String): Unique account name
+      - first_seen (DateTime): Datetime the user was first discovered
+    """
+
+    __tablename__ = 'known_user'
+
+    username = Column(String, primary_key=True)
+    first_seen = Column(DateTime, nullable=False, server_default=func.now())
+
+
 class DBConnection:
     """A configurable connection to the application database
 
