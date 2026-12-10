@@ -172,10 +172,19 @@ passwd/group enumeration:
   (group, username) pair, giving user-level candidates for free. Only a path exactly
   two levels below the mount counts as a candidate - a quota record deeper than that
   (a file or dotfile inside a user's home directory) is not mistaken for a username.
-- Each `generic`/`vast` quota path is group-keyed (`/<mount>/<group>`, exactly one level
-  below the mount - which notify based on a user's primary group matching a project
-  directory). Each such group is expanded to its members via a single, targeted
-  `getgrnam` lookup (its `gr_mem` list).
+- `generic`/`vast` file systems notify based on a user's primary group matching a
+  project directory (`/<mount>/<group>`). Candidate groups are the entry names listed
+  directly under each such mount - **not** anything from VAST quota records: unlike
+  `ihome`, `generic`/`vast` quota computation reads the filesystem directly via
+  `statvfs` and never consults the VAST API, so a quota record's presence or absence
+  says nothing about which groups actually have an allocation. Each group name is then
+  expanded to its members via a single, targeted `getgrnam` lookup (its `gr_mem` list).
+  No type check (e.g. "is this actually a directory") is performed on an individual
+  entry - only a plain listing of the mount root itself - because some storage ACL
+  models (confirmed on VAST-backed mounts) can deny even that check for a
+  restricted-permission (e.g. `770`) project directory, despite its name being visible
+  in the parent listing; a name that isn't a real group is instead filtered out for
+  free via the `KeyError` from `getgrnam`.
 - Every candidate username is resolved individually via a targeted `getpwnam` lookup. A
   name that fails to resolve is logged at `DEBUG` (not `WARNING`) - this is routine and
   high-volume, since storage paths commonly include former users' lingering

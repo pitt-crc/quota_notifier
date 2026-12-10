@@ -173,14 +173,19 @@ class GetUsersFromMultipleFilesystems(DefaultSetupTeardown, TestCase):
         self.assertIn('root', usernames)
 
     def test_ignores_files_directly_under_mount(self) -> None:
-        """Test a plain file directly under a generic/vast mount is not treated as a group"""
+        """Test a plain file directly under a generic/vast mount contributes no candidate users
+
+        No type check (``is_dir``) is performed on mount-root entries (see
+        ``_list_group_directory_names``), since that itself can require
+        permission the running account doesn't have. A name that isn't
+        actually a group is instead filtered out for free via the
+        ``KeyError`` from ``getgrnam``.
+        """
 
         (Path(self.group_dir.name) / 'not-a-group.txt').touch()
 
-        with patch('quota_notifier.shell.grp.getgrnam') as mock_getgrnam:
-            UserNotifier().get_users()
-
-        mock_getgrnam.assert_not_called()
+        usernames = {user.username for user in UserNotifier().get_users()}
+        self.assertEqual({self.ihome_user}, usernames)
 
     def test_group_discovery_does_not_use_getpwall(self) -> None:
         """Test generic/vast group-member discovery never falls back to a full passwd enumeration"""
@@ -233,6 +238,50 @@ class GetUsersFromMultipleFilesystems(DefaultSetupTeardown, TestCase):
             usernames = {user.username for user in UserNotifier().get_users()}
 
         self.assertIn('root', usernames)
+
+    def test_restricted_mode_group_still_discovered(self) -> None:
+        """Test a group is still discovered even when a type check on its directory would be denied
+
+        Confirmed on the production cluster: ~1,390 /ix, /ix1, /ix3, /vast
+        project directories are mode 770 (not world-traversable), and a type
+        check (``stat``/``is_dir``) on such a directory can itself be denied
+        under VAST's ACL model - even though its NAME is plainly visible in
+        a listing of the mount root. This can't be reproduced with plain
+        POSIX permission bits on a local filesystem (``stat`` only needs
+        search permission on the *parent*, confirmed separately), so the
+        failure is forced directly: discovery must not perform any
+        stat/type check on individual mount-root entries at all.
+        """
+
+        (Path(self.group_dir.name) / 'restricted-group').mkdir()
+
+        fake_group = SimpleNamespace(gr_mem=['root'])
+        with patch('quota_notifier.shell.grp.getgrnam', return_value=fake_group), \
+                patch.object(Path, 'is_dir', side_effect=PermissionError('Permission denied')):
+            usernames = {user.username for user in UserNotifier().get_users()}
+
+        self.assertIn('root', usernames)
+
+    def test_does_not_scandir_into_group_directory(self) -> None:
+        """Test discovery only lists the mount root - never scans into an individual group directory"""
+
+        group_path = Path(self.group_dir.name) / 'project-group'
+        group_path.mkdir()
+
+        fake_group = SimpleNamespace(gr_mem=['root'])
+        original_iterdir = Path.iterdir
+        call_targets = []
+
+        def recording_iterdir(path_self):
+            call_targets.append(path_self)
+            return original_iterdir(path_self)
+
+        with patch('quota_notifier.shell.grp.getgrnam', return_value=fake_group), \
+                patch.object(Path, 'iterdir', recording_iterdir):
+            UserNotifier().get_users()
+
+        self.assertNotIn(group_path, call_targets)
+        self.assertIn(Path(self.group_dir.name), call_targets)
 
 
 class GetUserQuotas(DefaultSetupTeardown, TestCase):
@@ -503,7 +552,13 @@ class AuditGroupDirectories(DefaultSetupTeardown, TestCase):
 
         self.test_user = User(os.getenv('USER'))
         (Path(self.temp_dir.name) / self.test_user.group).mkdir()
-        self.orphan_dir = Path(self.temp_dir.name) / 'orphaned-group'
+
+        # Named after a group that actually exists on the system (but has no
+        # matching discovered member) - a made-up name would now be correctly
+        # filtered out by `group_exists` before ever reaching the warning
+        self.orphan_group = 'root'
+        self.assertNotEqual(self.test_user.group, self.orphan_group)
+        self.orphan_dir = Path(self.temp_dir.name) / self.orphan_group
         self.orphan_dir.mkdir()
 
         self.mock_file_system = FileSystemSchema(
@@ -516,7 +571,16 @@ class AuditGroupDirectories(DefaultSetupTeardown, TestCase):
         with self.assertLogs(level='WARNING') as captured:
             UserNotifier._audit_group_directories([self.test_user])
 
-        self.assertTrue(any('orphaned-group' in message for message in captured.output))
+        self.assertTrue(any(self.orphan_group in message for message in captured.output))
+
+    def test_ignores_non_group_directory(self) -> None:
+        """Test a directory whose name isn't a real group is not flagged, avoiding false-positive noise"""
+
+        self.orphan_dir.rmdir()
+        (Path(self.temp_dir.name) / 'not-a-real-group').mkdir()
+
+        with self.assertNoLogs(level='WARNING'):
+            UserNotifier._audit_group_directories([self.test_user])
 
     def test_no_warning_when_all_directories_matched(self) -> None:
         """Test no WARNING is logged when every directory has a matching resolved user"""

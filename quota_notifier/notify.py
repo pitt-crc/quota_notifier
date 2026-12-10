@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 from .disk_utils import AbstractQuota, BeeGFSQuota, QuotaFactory, VastApiQuota
 from .orm import DBConnection, KnownUser, Notification
 from .settings import ApplicationSettings
-from .shell import User, group_secondary_members
+from .shell import User, group_exists, group_secondary_members
 
 DEFAULT_TEMPLATE_PATH = Path(__file__).parent / 'data' / 'template.html'
 CUSTOM_TEMPLATE_PATH = Path('/etc/notifier/template.html')
@@ -134,7 +134,7 @@ class UserNotifier:
 
     @staticmethod
     def _list_group_directory_names(file_sys) -> Optional[Set[str]]:
-        """Return the directory names found directly under a file system's mount
+        """Return the entry names found directly under a file system's mount
 
         This is the single source of truth for "which project groups exist"
         on a group-keyed file system, shared by both discovery
@@ -147,15 +147,28 @@ class UserNotifier:
         reliable signal for which groups have a real, enforced allocation;
         the directory listing is.
 
+        Only the mount's own listing is read - via a single ``iterdir()``
+        call on the mount root - and no type check (``is_dir``/``stat``) is
+        performed on any individual entry. Confirmed in production: on
+        VAST-backed mounts, a restricted-permission (e.g. ``770``) project
+        directory can deny even a type check, though its name is plainly
+        visible in the parent listing - and since this method originally
+        checked each entry's type inside one set comprehension, a single
+        such denial silently discarded every other group on the mount too,
+        not just the restricted one. A name that isn't actually a group is
+        instead filtered out later and for free, via the ``KeyError`` from
+        ``grp.getgrnam`` (see ``group_secondary_members``), which needs no
+        filesystem access to the entry at all.
+
         Args:
             file_sys: A ``generic``/``vast`` file system setting
 
         Returns:
-            A set of directory names, or ``None`` if the directory could not be listed
+            A set of entry names, or ``None`` if the mount itself could not be listed
         """
 
         try:
-            return {entry.name for entry in file_sys.path.iterdir() if entry.is_dir()}
+            return {entry.name for entry in file_sys.path.iterdir()}
 
         except OSError as caught:
             logging.warning(f'Could not list directory entries for {file_sys.name!r}: {caught}')
@@ -325,6 +338,10 @@ class UserNotifier:
         source ``_candidate_users`` uses to discover members for these file
         systems - so this audit can't flag a group as uncovered against a
         different notion of "which groups exist" than discovery itself used.
+        Entries are additionally confirmed as real groups via ``group_exists``
+        (a plain group-database lookup) before being flagged, so a stray
+        non-group file sitting at the mount root doesn't show up as a false
+        "uncovered project directory".
 
         Args:
             users: The users discovered for this run
@@ -336,10 +353,11 @@ class UserNotifier:
             if file_sys.type not in ('generic', 'vast'):
                 continue
 
-            subdirs = UserNotifier._list_group_directory_names(file_sys)
-            if subdirs is None:
+            entry_names = UserNotifier._list_group_directory_names(file_sys)
+            if entry_names is None:
                 continue
 
+            subdirs = {name for name in entry_names if group_exists(name)}
             unmatched = sorted(subdirs - resolved_groups)
             if unmatched:
                 logging.warning(

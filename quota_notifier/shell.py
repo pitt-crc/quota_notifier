@@ -185,3 +185,24 @@ def group_secondary_members(group_name: str) -> set[str]:
     except KeyError:
         logging.debug(f'No matching group found for {group_name!r}')
         return set()
+
+
+def group_exists(group_name: str) -> bool:
+    """Return whether a group with the given name exists
+
+    A single, targeted ``grp.getgrnam`` lookup - does not require group
+    enumeration and needs no filesystem access to any directory.
+
+    Args:
+        group_name: Name of the group to check
+
+    Returns:
+        Whether a matching group exists
+    """
+
+    try:
+        grp.getgrnam(group_name)
+        return True
+
+    except KeyError:
+        return False
