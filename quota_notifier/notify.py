@@ -106,8 +106,11 @@ class UserNotifier:
 
         allowed_users = []
         for user in cls._candidate_users():
-            if not (cls._id_in_blacklist(user.uid, uid_blacklist) or cls._id_in_blacklist(user.gid, gid_blacklist)):
-                allowed_users.append(user)
+            if cls._id_in_blacklist(user.uid, uid_blacklist) or cls._id_in_blacklist(user.gid, gid_blacklist):
+                logging.debug(f'Dropping {user.username!r} (uid={user.uid}, gid={user.gid}): blacklisted')
+                continue
+
+            allowed_users.append(user)
 
         logging.debug(f'Found {len(allowed_users)} non-blacklisted users')
         return allowed_users
@@ -168,11 +171,14 @@ class UserNotifier:
         """
 
         try:
-            return {entry.name for entry in file_sys.path.iterdir()}
+            names = {entry.name for entry in file_sys.path.iterdir()}
 
         except OSError as caught:
             logging.warning(f'Could not list directory entries for {file_sys.name!r}: {caught}')
             return None
+
+        logging.debug(f'{file_sys.name!r} mount-root listing ({len(names)} entries): {sorted(names)}')
+        return names
 
     @staticmethod
     def _candidate_users() -> Iterator[User]:
@@ -233,11 +239,18 @@ class UserNotifier:
             if file_sys.type in ('generic', 'vast'):
                 candidate_groups.update(UserNotifier._list_group_directory_names(file_sys) or set())
 
+        logging.debug(
+            f'Candidate groups for generic/vast expansion ({len(candidate_groups)}): {sorted(candidate_groups)}')
+
         for group in candidate_groups:
-            for username in group_secondary_members(group) - resolved_users.keys():
+            members = group_secondary_members(group)
+            logging.debug(f'getgrnam({group!r}).gr_mem -> {sorted(members)}')
+
+            for username in members - resolved_users.keys():
                 user = User.from_name_if_exists(username)
                 if user is not None:
                     resolved_users[username] = user
+                    logging.debug(f'Added {username!r} to candidate pool via secondary membership in {group!r}')
 
         yield from resolved_users.values()
 
@@ -331,22 +344,24 @@ class UserNotifier:
         """Warn about project directories with no resolvable, notifiable user
 
         For ``generic``/``vast`` file systems, usage is attributed to a user
-        by matching their primary group name to a subdirectory of the file
-        system. A project directory whose group has no member in the
-        discovered ``users`` list would otherwise go unmonitored without any
-        indication why. Uses ``_list_group_directory_names`` - the same
-        source ``_candidate_users`` uses to discover members for these file
-        systems - so this audit can't flag a group as uncovered against a
-        different notion of "which groups exist" than discovery itself used.
-        Entries are additionally confirmed as real groups via ``group_exists``
-        (a plain group-database lookup) before being flagged, so a stray
-        non-group file sitting at the mount root doesn't show up as a false
+        who either has the directory's name as their *primary* group, or is
+        listed as a *secondary* (``gr_mem``) member of it - both are
+        notifiable, and a project directory covered by neither would
+        otherwise go unmonitored without any indication why. Uses
+        ``_list_group_directory_names`` - the same source ``_candidate_users``
+        uses to discover members for these file systems - so this audit
+        can't flag a group as uncovered against a different notion of
+        "which groups exist" than discovery itself used. Entries are
+        additionally confirmed as real groups via ``group_exists`` (a plain
+        group-database lookup) before being flagged, so a stray non-group
+        file sitting at the mount root doesn't show up as a false
         "uncovered project directory".
 
         Args:
             users: The users discovered for this run
         """
 
+        discovered_usernames = {user.username for user in users}
         resolved_groups = {user.group for user in users} - {None}
 
         for file_sys in ApplicationSettings.get('file_systems'):
@@ -358,7 +373,9 @@ class UserNotifier:
                 continue
 
             subdirs = {name for name in entry_names if group_exists(name)}
-            unmatched = sorted(subdirs - resolved_groups)
+            unmatched = sorted(
+                name for name in (subdirs - resolved_groups)
+                if not (group_secondary_members(name) & discovered_usernames))
             if unmatched:
                 logging.warning(
                     f'File system {file_sys.name!r} has {len(unmatched)} project directory(s) with no '

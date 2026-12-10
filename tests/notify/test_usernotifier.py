@@ -283,6 +283,43 @@ class GetUsersFromMultipleFilesystems(DefaultSetupTeardown, TestCase):
         self.assertNotIn(group_path, call_targets)
         self.assertIn(Path(self.group_dir.name), call_targets)
 
+    def test_secondary_member_discovered_with_name_sensitive_group_lookup(self) -> None:
+        """Test group-member discovery end-to-end using a name-sensitive getgrnam substitute
+
+        Earlier tests mocked ``getgrnam`` with ``return_value=`` - a single
+        canned response regardless of which group name was actually passed
+        in. That would mask a bug where the wrong name gets looked up, or
+        where the code's real per-name behavior otherwise diverges from
+        what a blanket mock would reveal. This uses a ``side_effect`` that
+        only returns members for the exact expected group name (``KeyError``
+        for anything else, matching real ``grp`` semantics) and the real,
+        unmocked ``pwd.getpwnam`` for username resolution - reproducing the
+        reported production scenario (group resolves, gr_mem has one member,
+        member resolves) as closely as a sandboxed test can.
+        """
+
+        (Path(self.group_dir.name) / 'cs2910_2025f').mkdir()
+        # A second, unrelated group directory with a DIFFERENT response - if
+        # the code ever looked up the wrong name, this group's member would
+        # end up in the pool instead of/alongside root's, or 'root' would be
+        # missing because the wrong branch's KeyError masked it.
+        (Path(self.group_dir.name) / 'unrelated-group').mkdir()
+
+        group_responses = {
+            'cs2910_2025f': SimpleNamespace(gr_mem=['root']),
+            'unrelated-group': SimpleNamespace(gr_mem=[]),
+        }
+
+        def fake_getgrnam(name):
+            if name not in group_responses:
+                raise KeyError(f'getgrnam(): name not found: {name!r}')
+            return group_responses[name]
+
+        with patch('quota_notifier.shell.grp.getgrnam', side_effect=fake_getgrnam):
+            usernames = {user.username for user in UserNotifier().get_users()}
+
+        self.assertIn('root', usernames)
+
 
 class GetUserQuotas(DefaultSetupTeardown, TestCase):
     """Test the fetching of user quotas via the ``get_user_quotas`` method"""
@@ -581,6 +618,23 @@ class AuditGroupDirectories(DefaultSetupTeardown, TestCase):
 
         with self.assertNoLogs(level='WARNING'):
             UserNotifier._audit_group_directories([self.test_user])
+
+    def test_no_warning_when_user_is_secondary_member(self) -> None:
+        """Test no WARNING is logged when a discovered user is a secondary (``gr_mem``) member
+
+        A discovered user's *primary* group matching the directory name
+        isn't the only way a group can be covered - a user listed as a
+        secondary member of the group is just as notifiable, even though
+        their own ``.group`` property reports a different primary group
+        entirely (exactly the reported production case: a student's
+        primary group is their personal group, not the course group they
+        are a supplementary member of).
+        """
+
+        fake_group = SimpleNamespace(gr_mem=[self.test_user.username])
+        with patch('quota_notifier.shell.grp.getgrnam', return_value=fake_group):
+            with self.assertNoLogs(level='WARNING'):
+                UserNotifier._audit_group_directories([self.test_user])
 
     def test_no_warning_when_all_directories_matched(self) -> None:
         """Test no WARNING is logged when every directory has a matching resolved user"""
